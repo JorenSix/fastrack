@@ -39,11 +39,13 @@ static uint64_t           g_out_underruns, g_out_missing_frames;
 static int64_t            g_margin_min = INT64_MAX;
 static double             g_jitter_max_ms;
 static double             g_ms_per_tick;
+static double             g_in_lag_max_ms;
 static int                g_xrun_logs;  // reasons logged since the last stream start
 
 // USB-thread-only state for input alignment
 static int64_t            g_in_offset;
 static bool               g_in_aligned;
+static bool               g_clock_live;   // the USB engine has published a clock this run
 static uint64_t           g_last_out_pos;
 
 static void logf_(const char *fmt, ...)
@@ -86,20 +88,30 @@ static void on_render(void *ctx, uint64_t pos, float *buf, uint32_t frames)
     atomic_store_explicit(&s->out_consumed, pos + frames, memory_order_release);
 }
 
-static void on_capture(void *ctx, uint64_t pos, const float *buf, uint32_t frames)
+static void on_capture(void *ctx, uint64_t pos, uint64_t host, const float *buf, uint32_t frames)
 {
     ftp_shm *s = g_shm;
-    // Map the input frame counter onto the device (output) time line so that
-    // the newest captured frame lines up with "now" on the clock line.
+    // Place the input on the clock line by its hardware time stamp: the newest
+    // captured frame gets the device sample time of the moment it arrived.
+    // (Aligning to the last rendered output position instead depended on
+    // whether the IN or OUT completion of a USB frame ran first, which put the
+    // input a whole transfer late at random and starved the HAL: clicks.)
+    uint64_t as, ah;
+    double tps;
+    // wait for the engine's clock line: the nominal seed written at start is a few ms off
+    if (!g_clock_live || !ftp_shm_read_clock(s, &as, &ah, &tps)) return;
     int64_t newest = (int64_t)(pos + frames) + g_in_offset;
-    int64_t target = (int64_t)g_last_out_pos;
-    // in/out completion order can swing the alignment by a whole transfer
-    int64_t tol = (int64_t)atomic_load(&s->output_queue_frames) + (int64_t)atomic_load(&s->rate) * 2 / 1000;
+    int64_t target = (int64_t)as + (int64_t)llround(((double)host - (double)ah) / tps);
+    // in and out share the device clock: only jitter remains, realign on anything larger
+    int64_t tol = (int64_t)atomic_load(&s->rate) * 3 / 1000;
     if (!g_in_aligned || newest - target > tol || target - newest > tol) {
         if (g_in_aligned) { atomic_fetch_add(&s->xruns, 1); if (g_xrun_logs < 5) { g_xrun_logs++; LOGF("xrun: input re-aligned by %lld frames", (long long)(target - newest)); } }
         g_in_offset = target - (int64_t)(pos + frames);
         g_in_aligned = true;
     }
+    // how far the newest input trails "now" when it reaches the ring (must stay below the input safety offset)
+    double lag = ((double)mach_absolute_time() - (double)host) * g_ms_per_tick;
+    if (lag > g_in_lag_max_ms) g_in_lag_max_ms = lag;
     uint64_t start = (uint64_t)((int64_t)pos + g_in_offset);
     const uint32_t mask = FTP_RING_FRAMES - 1, stride = FTP_SHM_IN_CH * FTP_SHM_BPS;
     uint32_t done = 0;
@@ -116,6 +128,7 @@ static void on_capture(void *ctx, uint64_t pos, const float *buf, uint32_t frame
 static void on_clock(void *ctx, uint64_t sample, uint64_t host, double tps)
 {
     ftp_shm_write_clock(g_shm, sample, host, tps);
+    g_clock_live = true;
     double j = fabs((double)mach_absolute_time() - (double)host) * g_ms_per_tick;
     if (j > g_jitter_max_ms) g_jitter_max_ms = j;
 }
@@ -123,13 +136,14 @@ static void on_clock(void *ctx, uint64_t sample, uint64_t host, double tps)
 static void report_stats(void)
 {
     if (!atomic_load(&g_shm->running)) return;
-    LOGF("stats: out underruns %llu (%llu frames), min out margin %.2f ms, in underruns %u, xruns %u, clock jitter max %.2f ms",
+    LOGF("stats: out underruns %llu (%llu frames), min out margin %.2f ms, in underruns %u (in lag max %.2f ms), xruns %u, clock jitter max %.2f ms",
          (unsigned long long)g_out_underruns, (unsigned long long)g_out_missing_frames,
          g_margin_min == INT64_MAX ? 0.0 : g_margin_min * 1000.0 / atomic_load(&g_shm->rate),
-         atomic_exchange(&g_shm->in_underruns, 0), atomic_exchange(&g_shm->xruns, 0), g_jitter_max_ms);
+         atomic_exchange(&g_shm->in_underruns, 0), g_in_lag_max_ms, atomic_exchange(&g_shm->xruns, 0), g_jitter_max_ms);
     g_out_underruns = g_out_missing_frames = 0;
     g_margin_min = INT64_MAX;
     g_jitter_max_ms = 0;
+    g_in_lag_max_ms = 0;
 }
 
 static void broadcast(xpc_object_t peers, xpc_object_t msg)
@@ -190,6 +204,7 @@ static int stream_start(void)
     atomic_store(&s->out_consumed, 0);
     atomic_store(&s->out_written_end, 0);
     g_in_aligned = false;
+    g_clock_live = false;
     g_last_out_pos = 0;
     g_xrun_logs = 0;
     atomic_store(&s->rate, g_rate);

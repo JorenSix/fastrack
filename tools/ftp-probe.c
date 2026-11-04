@@ -159,7 +159,7 @@ static void wav_header(FILE *f, uint32_t rate, uint64_t frames)
     put_le(f, 6, 2); put_le(f, 24, 2); fwrite("data", 1, 4, f); put_le(f, data, 4);
 }
 
-static void capture(void *ctx, uint64_t pos, const float *buf, uint32_t frames)
+static void capture(void *ctx, uint64_t pos, uint64_t host, const float *buf, uint32_t frames)
 {
     (void)pos;
     probe *p = ctx;
