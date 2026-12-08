@@ -73,7 +73,7 @@ static _Atomic bool  g_out_mute, g_in_mute;
 
 static dispatch_queue_t g_xq;      // XPC connection target queue (events, async replies)
 static dispatch_queue_t g_rq;      // synchronous requests (never the target queue)
-static xpc_connection_t g_conn;
+static xpc_connection_t _Atomic g_conn; // replaced on g_xq, read from g_rq too
 static ftp_shm *_Atomic g_shm;
 static _Atomic bool g_present;
 
@@ -163,10 +163,12 @@ static void set_present(bool present)
 
 static void hello(void);
 
+static void reconnect(xpc_connection_t dead, uint64_t delay_s);
+
 static void connect_daemon(void)
 {
-    g_conn = xpc_connection_create_mach_service(FTP_SERVICE_NAME, g_xq, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
-    xpc_connection_set_event_handler(g_conn, ^(xpc_object_t ev) {
+    xpc_connection_t c = xpc_connection_create_mach_service(FTP_SERVICE_NAME, g_xq, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+    xpc_connection_set_event_handler(c, ^(xpc_object_t ev) {
         if (xpc_get_type(ev) == XPC_TYPE_DICTIONARY) {
             const char *op = xpc_dictionary_get_string(ev, FTP_KEY_OP);
             if (op && !strcmp(op, "status")) set_present(xpc_dictionary_get_bool(ev, FTP_KEY_PRESENT));
@@ -174,16 +176,39 @@ static void connect_daemon(void)
             // daemon restarted: re-handshake (new shared memory)
             set_present(false);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), g_xq, ^{ hello(); });
+        } else if (ev == XPC_ERROR_CONNECTION_INVALID) {
+            // the connection is dead for good (e.g. looked up before launchd
+            // published the service): without a new one the device never shows up
+            reconnect(c, 1);
         }
     });
-    xpc_connection_resume(g_conn);
+    atomic_store(&g_conn, c);
+    xpc_connection_resume(c);
+}
+
+// Runs on g_xq. Replaces `dead` with a fresh connection, unless that already happened.
+static void reconnect(xpc_connection_t dead, uint64_t delay_s)
+{
+    if (atomic_load(&g_conn) != dead) return;
+    LOG("fasttrackd connection invalid, reconnecting");
+    set_present(false);
+    // The old connection is cancelled but intentionally leaked, like an old
+    // shared memory mapping: request() on g_rq may still be using it.
+    xpc_connection_cancel(dead);
+    connect_daemon();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_s * NSEC_PER_SEC), g_xq, ^{ hello(); });
 }
 
 static void hello(void)
 {
+    xpc_connection_t c = atomic_load(&g_conn);
     xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_string(msg, FTP_KEY_OP, "hello");
-    xpc_connection_send_message_with_reply(g_conn, msg, g_xq, ^(xpc_object_t r) {
+    xpc_connection_send_message_with_reply(c, msg, g_xq, ^(xpc_object_t r) {
+        if (r == XPC_ERROR_CONNECTION_INVALID) {
+            reconnect(c, 3);
+            return;
+        }
         if (xpc_get_type(r) != XPC_TYPE_DICTIONARY) {
             LOG("fasttrackd not reachable, retrying");
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), g_xq, ^{ hello(); });
@@ -210,7 +235,7 @@ static xpc_object_t request(const char *op, uint64_t rate, uint64_t input)
     xpc_dictionary_set_string(msg, FTP_KEY_OP, op);
     xpc_dictionary_set_uint64(msg, FTP_KEY_RATE, rate);
     xpc_dictionary_set_uint64(msg, FTP_KEY_INPUT, input);
-    xpc_object_t r = xpc_connection_send_message_with_reply_sync(g_conn, msg);
+    xpc_object_t r = xpc_connection_send_message_with_reply_sync(atomic_load(&g_conn), msg);
     xpc_release(msg);
     return r;
 }

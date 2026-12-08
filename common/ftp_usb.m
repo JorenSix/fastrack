@@ -304,7 +304,7 @@ static void in_done(FTPEngine *e, int si, IOReturn st, IOUSBHostIsochronousTrans
         ftp_unpack_s24be(e->in_tmp + (size_t)frames * FTP_IN_CHANNELS, base + tl[i].offset, n, FTP_IN_CHANNELS, 0);
         frames += n;
     }
-    if (frames && e->cb.capture) e->cb.capture(e->cb.ctx, e->in_pos, e->in_tmp, frames);
+    if (frames && e->cb.capture) e->cb.capture(e->cb.ctx, e->in_pos, tl[e->cfg.pkts - 1].timeStamp, e->in_tmp, frames);
     e->in_pos += frames;
     if (!submit_in(e, si)) xfer_done(e);
 }

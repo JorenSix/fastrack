@@ -45,8 +45,9 @@ typedef struct {
     // Produce `frames` interleaved 4-channel float frames for device output
     // sample position `pos`. Called on the USB event thread.
     void (*render)(void *ctx, uint64_t pos, float *buf, uint32_t frames);
-    // Captured interleaved 2-channel float frames, `pos` = input frame counter.
-    void (*capture)(void *ctx, uint64_t pos, const float *buf, uint32_t frames);
+    // Captured interleaved 2-channel float frames, `pos` = input frame counter,
+    // `host` = hardware time stamp (mach_absolute_time) of the last packet.
+    void (*capture)(void *ctx, uint64_t pos, uint64_t host, const float *buf, uint32_t frames);
     // Clock line: output sample position `sample` is consumed at host time
     // `host` (mach_absolute_time units), advancing `ticks_per_sample`.
     void (*clock)(void *ctx, uint64_t sample, uint64_t host, double ticks_per_sample);
