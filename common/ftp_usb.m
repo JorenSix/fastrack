@@ -16,8 +16,9 @@
 #include "ftp_usb.h"
 #include "ftp_format.h"
 #include "ftp_clock.h"
+#include "ftp_output.h"
 
-#define MAX_XFERS 32
+#define MAX_XFERS FTP_OUTPUT_MAX_SLOTS
 #define MAX_PKTS  16
 
 #define LOG(d, ...) do { if ((d)->verbose) { fprintf(stderr, "ftp: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
@@ -29,8 +30,6 @@ typedef struct {
 
 typedef struct {
     iso_xfer  x[2];          // [0] EP 0x03 (out 1/2), [1] EP 0x04 (out 3/4)
-    uint32_t  gen_sent[2];
-    uint32_t  gen_rendered;
     uint32_t  sizes[MAX_PKTS];
     uint32_t  total;
     float    *staging;
@@ -51,7 +50,9 @@ typedef struct {
     pthread_cond_t cond;
     int inflight;
     atomic_bool stopping, gone, closing;
-    bool running;
+    atomic_bool running;
+    dispatch_source_t watchdog;
+    uint64_t last_completion[3];
 
     ftp_stream_config cfg;
     int alt, max_packet, n_out;
@@ -60,6 +61,7 @@ typedef struct {
     ftp_sched sched;
     uint64_t out_pos, in_pos;
     out_slot slots[MAX_XFERS];
+    ftp_output_queue output;
     iso_xfer in_x[MAX_XFERS];
     uint64_t next_frame[3];  // per stream: out12, out34, in
     float *in_tmp;
@@ -72,6 +74,13 @@ typedef struct {
 }
 @end
 @implementation FTPEngine
+- (void)dealloc
+{
+    for (int i = 0; i < MAX_XFERS; i++) free(slots[i].staging);
+    free(in_tmp);
+    pthread_mutex_destroy(&lock);
+    pthread_cond_destroy(&cond);
+}
 @end
 
 struct ftp_dev { void *engine; }; // opaque wrapper (holds a retained FTPEngine)
@@ -165,6 +174,8 @@ int ftp_midi_send(ftp_dev *d, const uint8_t *pkts, size_t len)
 
 /* ----------------------------------------------------------------- audio */
 
+static void request_recovery(FTPEngine *e, const char *reason);
+
 static void clock_tick(FTPEngine *e, uint64_t hw_time)
 {
     double now = (double)hw_time;
@@ -175,8 +186,8 @@ static void clock_tick(FTPEngine *e, uint64_t hw_time)
     } else {
         double err = now - e->dll.t1;
         if (fabs(err) > period * (e->cfg.xfers - 1)) {
-            report_xrun(e, "clock jump: USB schedule slipped");
-            ftp_dll_init(&e->dll, now, period, e->cfg.pkts / 1000.0, 2.0);
+            request_recovery(e, "clock jump: USB schedule slipped");
+            return;
         } else {
             ftp_dll_update(&e->dll, now);
             if (e->dll.ticks == (uint64_t)(2000 / e->cfg.pkts)) ftp_dll_set_bw(&e->dll, 0.5);
@@ -195,10 +206,9 @@ static void render_slot(FTPEngine *e, out_slot *s)
     if (e->cb.render) e->cb.render(e->cb.ctx, e->out_pos, s->staging, s->total);
     else memset(s->staging, 0, sizeof(float) * FTP_OUT_CHANNELS * s->total);
     e->out_pos += s->total;
-    s->gen_rendered++;
 }
 
-// Frame scheduling: contiguous per stream; if we fell behind, skip ahead.
+// Frame scheduling stays contiguous; a missed schedule requires group recovery.
 static const char *stream_name(int stream) { return stream == 0 ? "OUT12" : stream == 1 ? "OUT34" : "IN"; }
 
 // FTP_TRACE=1: log scheduling details of the first transfers of each stream start
@@ -211,10 +221,33 @@ static uint64_t take_frame(FTPEngine *e, int stream)
     return f;
 }
 
-static void resync_frames(FTPEngine *e)
+// A failed schedule must be reset as a group, never endpoint by endpoint.
+// The owner must restart from its control queue, not from this USB queue.
+static void request_recovery(FTPEngine *e, const char *reason)
 {
-    uint64_t now = [e->ifOut12 frameNumberWithTime:NULL] + 3;
-    for (int i = 0; i < 3; i++) if (e->next_frame[i] < now) e->next_frame[i] = now;
+    if (atomic_exchange(&e->stopping, true)) return;
+    report_xrun(e, reason);
+    if (e->cb.recover) e->cb.recover(e->cb.ctx, reason);
+}
+
+static void xfer_add(FTPEngine *e)
+{
+    pthread_mutex_lock(&e->lock);
+    e->inflight++;
+    pthread_mutex_unlock(&e->lock);
+}
+
+static void check_progress(FTPEngine *e, uint64_t now)
+{
+    if (!e->running || atomic_load(&e->stopping) || atomic_load(&e->gone)) return;
+    double timeout = fmax(500.0, 4.0 * e->cfg.xfers * e->cfg.pkts) * e->ticks_per_ms;
+    for (int stream = 0; stream < 3; stream++) {
+        if ((stream == 1 && e->n_out < 2) || (stream == 2 && !e->use_in)) continue;
+        if ((double)(now - e->last_completion[stream]) > timeout) {
+            request_recovery(e, "USB endpoint stalled");
+            break;
+        }
+    }
 }
 
 static bool submit_out(FTPEngine *e, int si, int ep);
@@ -237,17 +270,29 @@ static void out_done(FTPEngine *e, int si, int ep, IOReturn st, IOUSBHostIsochro
                 (unsigned long long)s->x[ep].frame, (unsigned long long)[e->ifOut12 frameNumberWithTime:NULL], (unsigned)st, pk);
     }
 
-    // completion arrived too late to keep the queue full -> reschedule
-    uint64_t hw = tl[e->cfg.pkts - 1].timeStamp;
-    if ((double)(mach_absolute_time() - hw) > e->ticks_per_ms * e->cfg.pkts * (e->cfg.xfers - 1)) {
-        report_xrun(e, "late completion");
-        resync_frames(e);
+    e->last_completion[ep] = mach_absolute_time();
+    bool bad = st != kIOReturnSuccess;
+    for (int i = 0; i < e->cfg.pkts; i++)
+        if (tl[i].status != kIOReturnSuccess || !tl[i].timeStamp) bad = true;
+    if (bad) {
+        request_recovery(e, "output USB transaction failed");
+    } else {
+        ftp_output_complete(&e->output, (unsigned)si, (unsigned)ep);
+        // Both endpoints must finish, and slots must recycle in USB order.
+        // A faster endpoint cannot overwrite the slower endpoint's next block.
+        while (!atomic_load(&e->stopping) && ftp_output_ready(&e->output)) {
+            unsigned slot = e->output.next;
+            uint64_t hw = e->slots[slot].x[0].tx[e->cfg.pkts - 1].timeStamp;
+            render_slot(e, &e->slots[slot]);
+            clock_tick(e, hw);
+            if (atomic_load(&e->stopping)) break;
+            ftp_output_advance(&e->output);
+            for (int out = 0; out < e->n_out; out++) {
+                if (!submit_out(e, (int)slot, out)) break;
+            }
+        }
     }
-    if (s->gen_rendered == s->gen_sent[ep]) {
-        render_slot(e, s);
-        clock_tick(e, hw);
-    }
-    if (!submit_out(e, si, ep)) xfer_done(e);
+    xfer_done(e);
 }
 
 static bool submit_out(FTPEngine *e, int si, int ep)
@@ -261,9 +306,9 @@ static bool submit_out(FTPEngine *e, int si, int ep)
         x->tx[i] = (IOUSBHostIsochronousTransaction){ .requestCount = s->sizes[i] * FTP_BYTES_PER_FRAME, .offset = off };
         off += s->sizes[i] * FTP_BYTES_PER_FRAME;
     }
-    s->gen_sent[ep] = s->gen_rendered;
     x->frame = take_frame(e, ep);
     NSError *err = nil;
+    xfer_add(e);
     BOOL ok = [e->pOut[ep] enqueueIORequestWithData:buf transactionList:x->tx transactionListCount:(NSUInteger)e->cfg.pkts
                                    firstFrameNumber:x->frame options:IOUSBHostIsochronousTransferOptionsNone error:&err
                                   completionHandler:^(IOReturn st, IOUSBHostIsochronousTransaction tl[]) { out_done(e, si, ep, st, tl); }];
@@ -272,14 +317,8 @@ static bool submit_out(FTPEngine *e, int si, int ep)
         e->stats.last_submit_error = (int)err.code;
         if (getenv("FTP_TRACE")) fprintf(stderr, "trace: OUT%d submit frame %llu now %llu -> %x\n", ep, (unsigned long long)x->frame,
                                          (unsigned long long)[e->ifOut12 frameNumberWithTime:NULL], (unsigned)err.code);
-        if (err.code == kIOReturnIsoTooOld || err.code == kIOReturnIsoTooNew) {
-            resync_frames(e);
-            x->frame = take_frame(e, ep);
-            ok = [e->pOut[ep] enqueueIORequestWithData:buf transactionList:x->tx transactionListCount:(NSUInteger)e->cfg.pkts
-                                      firstFrameNumber:x->frame options:IOUSBHostIsochronousTransferOptionsNone error:&err
-                                     completionHandler:^(IOReturn st, IOUSBHostIsochronousTransaction tl[]) { out_done(e, si, ep, st, tl); }];
-        }
-        if (!ok) { report_xrun(e, "OUT submit failed"); LOG(e, "OUT submit: %s", err.localizedDescription.UTF8String); }
+        xfer_done(e);
+        request_recovery(e, "OUT submit failed");
     }
     return ok;
 }
@@ -290,12 +329,19 @@ static void in_done(FTPEngine *e, int si, IOReturn st, IOUSBHostIsochronousTrans
     e->stats.in_last_status = st;
     if (fatal(st)) mark_gone(e);
     if (atomic_load(&e->stopping) || atomic_load(&e->gone) || st == kIOReturnAborted) { xfer_done(e); return; }
+    e->last_completion[2] = mach_absolute_time();
+    if (st != kIOReturnSuccess && st != kIOReturnUnderrun) {
+        request_recovery(e, "input USB transfer failed");
+        xfer_done(e);
+        return;
+    }
     const uint8_t *base = e->inData[si].bytes;
     uint32_t frames = 0;
     for (int i = 0; i < e->cfg.pkts; i++) {
         if (tl[i].status != kIOReturnSuccess && tl[i].status != kIOReturnUnderrun) {
             e->stats.in_pkt_errors++;
             e->stats.in_last_pkt_status = tl[i].status;
+            request_recovery(e, "input USB transaction failed");
             continue;
         }
         uint32_t n = tl[i].completeCount / FTP_BYTES_PER_FRAME;
@@ -306,7 +352,8 @@ static void in_done(FTPEngine *e, int si, IOReturn st, IOUSBHostIsochronousTrans
     }
     if (frames && e->cb.capture) e->cb.capture(e->cb.ctx, e->in_pos, tl[e->cfg.pkts - 1].timeStamp, e->in_tmp, frames);
     e->in_pos += frames;
-    if (!submit_in(e, si)) xfer_done(e);
+    if (!atomic_load(&e->stopping)) submit_in(e, si);
+    xfer_done(e);
 }
 
 static bool submit_in(FTPEngine *e, int si)
@@ -316,6 +363,7 @@ static bool submit_in(FTPEngine *e, int si)
         x->tx[i] = (IOUSBHostIsochronousTransaction){ .requestCount = (uint32_t)e->max_packet, .offset = (uint32_t)(i * e->max_packet) };
     x->frame = take_frame(e, 2);
     NSError *err = nil;
+    xfer_add(e);
     BOOL ok = [e->pIn enqueueIORequestWithData:e->inData[si] transactionList:x->tx transactionListCount:(NSUInteger)e->cfg.pkts
                               firstFrameNumber:x->frame options:IOUSBHostIsochronousTransferOptionsNone error:&err
                              completionHandler:^(IOReturn st, IOUSBHostIsochronousTransaction tl[]) { in_done(e, si, st, tl); }];
@@ -324,14 +372,8 @@ static bool submit_in(FTPEngine *e, int si)
         e->stats.last_submit_error = (int)err.code;
         if (getenv("FTP_TRACE")) fprintf(stderr, "trace: IN submit frame %llu now %llu -> %x\n", (unsigned long long)x->frame,
                                          (unsigned long long)[e->ifOut12 frameNumberWithTime:NULL], (unsigned)err.code);
-        if (err.code == kIOReturnIsoTooOld || err.code == kIOReturnIsoTooNew) {
-            resync_frames(e);
-            x->frame = take_frame(e, 2);
-            ok = [e->pIn enqueueIORequestWithData:e->inData[si] transactionList:x->tx transactionListCount:(NSUInteger)e->cfg.pkts
-                                 firstFrameNumber:x->frame options:IOUSBHostIsochronousTransferOptionsNone error:&err
-                                completionHandler:^(IOReturn st, IOUSBHostIsochronousTransaction tl[]) { in_done(e, si, st, tl); }];
-        }
-        if (!ok) { report_xrun(e, "IN submit failed"); LOG(e, "IN submit: %s", err.localizedDescription.UTF8String); }
+        xfer_done(e);
+        request_recovery(e, "IN submit failed");
     }
     return ok;
 }
@@ -470,6 +512,12 @@ int ftp_open(ftp_dev **out, const ftp_callbacks *cb, int verbose)
             e->midiInData = [e->ifMidi ioDataWithCapacity:64 error:&err];
             if (e->pMidiIn && e->midiInData) dispatch_async(e->q, ^{ midi_submit(e); });
         }
+        e->watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, e->q);
+        dispatch_source_set_timer(e->watchdog, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
+        dispatch_source_set_event_handler(e->watchdog, ^{
+            check_progress(e, mach_absolute_time());
+        });
+        dispatch_resume(e->watchdog);
         ftp_dev *d = calloc(1, sizeof *d);
         d->engine = (__bridge_retained void *)e;
         *out = d;
@@ -478,7 +526,11 @@ int ftp_open(ftp_dev **out, const ftp_callbacks *cb, int verbose)
 }
 
 bool ftp_running(const ftp_dev *d) { return d && E((ftp_dev *)d)->running; }
-void ftp_get_stats(const ftp_dev *d, ftp_stats *out) { *out = E((ftp_dev *)d)->stats; }
+void ftp_get_stats(const ftp_dev *d, ftp_stats *out)
+{
+    FTPEngine *e = E((ftp_dev *)d);
+    dispatch_sync(e->q, ^{ *out = e->stats; });
+}
 
 uint32_t ftp_output_queue_frames(const ftp_dev *d)
 {
@@ -505,6 +557,11 @@ int ftp_start(ftp_dev *d, const ftp_stream_config *cfg)
     FTPEngine *e = E(d);
     if (e->running) ftp_stop(d);
     if (atomic_load(&e->gone)) return -4;
+    pthread_mutex_lock(&e->lock);
+    bool drained = e->inflight == 0;
+    pthread_mutex_unlock(&e->lock);
+    if (!drained) return -6; // Never reuse storage still owned by the kernel.
+    free_streams(e);
     if (!ftp_rate_supported(cfg->rate)) return -2;
 
     @autoreleasepool {
@@ -552,6 +609,7 @@ int ftp_start(ftp_dev *d, const ftp_stream_config *cfg)
         ftp_sched_init(&e->sched, e->cfg.rate);
         e->out_pos = e->in_pos = 0;
         e->dll_init = false;
+        ftp_output_init(&e->output, (unsigned)e->cfg.xfers, (unsigned)e->n_out);
         atomic_store(&e->stopping, false);
 
         size_t out_len = (size_t)e->cfg.pkts * e->max_frames * FTP_BYTES_PER_FRAME;
@@ -572,8 +630,9 @@ int ftp_start(ftp_dev *d, const ftp_stream_config *cfg)
         }
 
         // Prime: all streams start on the same frame, a few ms in the future.
-        __block int submitted = 0;
+        __block bool primed = true;
         dispatch_sync(e->q, ^{
+            e->running = true;
             // The first enqueue on a fresh pipe takes several ms; starting only
             // 4 frames ahead made the first packets kIOReturnIsoTooOld.
             uint64_t f0 = [e->ifOut12 frameNumberWithTime:NULL] + 12;
@@ -582,14 +641,16 @@ int ftp_start(ftp_dev *d, const ftp_stream_config *cfg)
             for (int i = 0; i < 3; i++) e->next_frame[i] = f0;
             for (int i = 0; i < e->cfg.xfers; i++) {
                 render_slot(e, &e->slots[i]);
-                for (int ep = 0; ep < e->n_out; ep++) if (submit_out(e, i, ep)) submitted++;
-                if (e->use_in && submit_in(e, i)) submitted++;
+                for (int ep = 0; ep < e->n_out; ep++) {
+                    if (!submit_out(e, i, ep)) { primed = false; break; }
+                }
+                if (primed && e->use_in && !submit_in(e, i)) primed = false;
+                if (!primed) break;
             }
-            pthread_mutex_lock(&e->lock);
-            e->inflight += submitted;
-            pthread_mutex_unlock(&e->lock);
+            uint64_t now = mach_absolute_time();
+            for (int i = 0; i < 3; i++) e->last_completion[i] = now;
         });
-        e->running = true;
+        if (!primed) { ftp_stop(d); return -1; }
         LOG(e, "streaming %u Hz alt %d: outputs %s, input %s, %d x %d ms transfers (IOUSBHost)", e->cfg.rate, e->alt,
             e->n_out == 2 ? "1-4" : "1/2", e->use_in ? (inIf == e->ifInA ? "analog" : "digital") : "off", e->cfg.xfers, e->cfg.pkts);
         return 0;
@@ -601,10 +662,10 @@ void ftp_stop(ftp_dev *d)
     FTPEngine *e = E(d);
     if (!e->running) return;
     atomic_store(&e->stopping, true);
-    @autoreleasepool {
+    dispatch_sync(e->q, ^{
         for (int ep = 0; ep < 2; ep++) if (e->pOut[ep]) [e->pOut[ep] abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
         if (e->pIn) [e->pIn abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
-    }
+    });
     pthread_mutex_lock(&e->lock);
     while (e->inflight > 0) {
         struct timespec ts;
@@ -613,7 +674,6 @@ void ftp_stop(ftp_dev *d)
         if (pthread_cond_timedwait(&e->cond, &e->lock, &ts) != 0) { LOG(e, "stop: %d transfers stuck", e->inflight); break; }
     }
     bool clean = e->inflight == 0;
-    e->inflight = 0;
     pthread_mutex_unlock(&e->lock);
     if (!atomic_load(&e->gone)) {
         [e->ifOut12 selectAlternateSetting:0 error:nil];
@@ -631,13 +691,14 @@ void ftp_close(ftp_dev *d)
     ftp_dev tmp = { (__bridge void *)e };
     ftp_stop(&tmp);
     atomic_store(&e->closing, true);
+    if (e->watchdog) { dispatch_source_cancel(e->watchdog); e->watchdog = nil; }
     @autoreleasepool {
         if (e->pMidiIn) [e->pMidiIn abortWithOption:IOUSBHostAbortOptionSynchronous error:nil];
         [e->ifMidi destroy]; [e->ifOut12 destroy]; [e->ifOut34 destroy]; [e->ifInA destroy]; [e->ifInD destroy];
         // destroy resets the device and re-registers drivers: AppleUSBAudio takes over again
         [e->dev destroy];
     }
-    pthread_mutex_destroy(&e->lock);
-    pthread_cond_destroy(&e->cond);
+    // Late completions retain the engine after a drain timeout. Its lock and
+    // condition must remain valid until those callbacks have returned.
     free(d);
 }
