@@ -30,6 +30,7 @@ typedef struct {
 
 typedef struct {
     iso_xfer  x[2];          // [0] EP 0x03 (out 1/2), [1] EP 0x04 (out 3/4)
+    uint64_t end_time[2];    // last USB frame time inferred from successful packets
     uint32_t  sizes[MAX_PKTS];
     uint32_t  total;
     float    *staging;
@@ -261,8 +262,19 @@ static void out_done(FTPEngine *e, int si, int ep, IOReturn st, IOUSBHostIsochro
     if (fatal(st)) mark_gone(e);
     if (atomic_load(&e->stopping) || atomic_load(&e->gone) || st == kIOReturnAborted) { xfer_done(e); return; }
     out_slot *s = &e->slots[si];
-    for (int i = 0; i < e->cfg.pkts; i++)
-        if (tl[i].status != kIOReturnSuccess) { e->stats.out_pkt_errors++; e->stats.out_last_pkt_status = tl[i].status; }
+    bool bad = st != kIOReturnSuccess;
+    s->end_time[ep] = 0;
+    for (int i = 0; i < e->cfg.pkts; i++) {
+        if (tl[i].status != kIOReturnSuccess) {
+            e->stats.out_pkt_errors++;
+            e->stats.out_last_pkt_status = tl[i].status;
+            if (tl[i].status != kIOReturnIsoTooOld) bad = true;
+        } else if (tl[i].timeStamp) {
+            // Scheduled USB frames are 1 ms apart, including missed packets.
+            s->end_time[ep] = tl[i].timeStamp +
+                (uint64_t)((e->cfg.pkts - 1 - i) * e->ticks_per_ms);
+        }
+    }
     if (trace_budget(e)) {
         char pk[160] = ""; size_t o = 0;
         for (int i = 0; i < e->cfg.pkts && o < sizeof pk - 12; i++) o += (size_t)snprintf(pk + o, sizeof pk - o, " %x", tl[i].status & 0xfff);
@@ -271,9 +283,6 @@ static void out_done(FTPEngine *e, int si, int ep, IOReturn st, IOUSBHostIsochro
     }
 
     e->last_completion[ep] = mach_absolute_time();
-    bool bad = st != kIOReturnSuccess;
-    for (int i = 0; i < e->cfg.pkts; i++)
-        if (tl[i].status != kIOReturnSuccess || !tl[i].timeStamp) bad = true;
     if (bad) {
         request_recovery(e, "output USB transaction failed");
     } else {
@@ -282,7 +291,12 @@ static void out_done(FTPEngine *e, int si, int ep, IOReturn st, IOUSBHostIsochro
         // A faster endpoint cannot overwrite the slower endpoint's next block.
         while (!atomic_load(&e->stopping) && ftp_output_ready(&e->output)) {
             unsigned slot = e->output.next;
-            uint64_t hw = e->slots[slot].x[0].tx[e->cfg.pkts - 1].timeStamp;
+            uint64_t hw = e->slots[slot].end_time[0];
+            if (!hw && e->n_out == 2) hw = e->slots[slot].end_time[1];
+            if (!hw) {
+                request_recovery(e, "no output USB timestamp");
+                break;
+            }
             render_slot(e, &e->slots[slot]);
             clock_tick(e, hw);
             if (atomic_load(&e->stopping)) break;
@@ -337,20 +351,25 @@ static void in_done(FTPEngine *e, int si, IOReturn st, IOUSBHostIsochronousTrans
     }
     const uint8_t *base = e->inData[si].bytes;
     uint32_t frames = 0;
+    uint64_t last_capture_time = 0;
     for (int i = 0; i < e->cfg.pkts; i++) {
         if (tl[i].status != kIOReturnSuccess && tl[i].status != kIOReturnUnderrun) {
             e->stats.in_pkt_errors++;
             e->stats.in_last_pkt_status = tl[i].status;
-            request_recovery(e, "input USB transaction failed");
+            // A missed capture frame cannot be replayed. Keep the remaining
+            // input packets and the independently scheduled playback queue live.
+            if (tl[i].status != kIOReturnIsoTooOld)
+                request_recovery(e, "input USB transaction failed");
             continue;
         }
         uint32_t n = tl[i].completeCount / FTP_BYTES_PER_FRAME;
         e->stats.in_bytes += tl[i].completeCount;
         if (tl[i].completeCount) e->stats.in_last_len = tl[i].completeCount;
         ftp_unpack_s24be(e->in_tmp + (size_t)frames * FTP_IN_CHANNELS, base + tl[i].offset, n, FTP_IN_CHANNELS, 0);
+        if (n) last_capture_time = tl[i].timeStamp;
         frames += n;
     }
-    if (frames && e->cb.capture) e->cb.capture(e->cb.ctx, e->in_pos, tl[e->cfg.pkts - 1].timeStamp, e->in_tmp, frames);
+    if (frames && e->cb.capture) e->cb.capture(e->cb.ctx, e->in_pos, last_capture_time, e->in_tmp, frames);
     e->in_pos += frames;
     if (!atomic_load(&e->stopping)) submit_in(e, si);
     xfer_done(e);
