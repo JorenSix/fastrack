@@ -196,6 +196,13 @@ static void on_midi(void *ctx, const uint8_t *pkts, size_t len)
 
 static void on_gone(void *ctx) { (void)ctx; fprintf(stderr, "device gone\n"); atomic_store(&g_quit, true); }
 
+static void on_recover(void *ctx, const char *reason)
+{
+    (void)ctx;
+    fprintf(stderr, "stream stopped: %s; rerun the probe to retry\n", reason);
+    atomic_store(&g_quit, true);
+}
+
 static int tone(uint32_t rate, double seconds, const char *wav_path, int digital, unsigned mask, bool le, bool no34, bool noin)
 {
     probe p = { .rate = rate, .channel_mask = mask };
@@ -205,7 +212,7 @@ static int tone(uint32_t rate, double seconds, const char *wav_path, int digital
         wav_header(p.wav, rate, 0);
     }
     ftp_callbacks cb = { .ctx = &p, .render = render, .capture = capture, .clock = on_clock,
-                         .midi_in = on_midi, .gone = on_gone, .xrun = on_xrun };
+                         .midi_in = on_midi, .gone = on_gone, .xrun = on_xrun, .recover = on_recover };
     ftp_dev *d;
     int r = ftp_open(&d, &cb, 1);
     if (r) {

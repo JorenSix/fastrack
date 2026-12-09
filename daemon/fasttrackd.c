@@ -136,6 +136,13 @@ static void on_clock(void *ctx, uint64_t sample, uint64_t host, double tps)
 static void report_stats(void)
 {
     if (!atomic_load(&g_shm->running)) return;
+    ftp_stats usb = {0};
+    if (g_dev) ftp_get_stats(g_dev, &usb);
+    LOGF("usb: EP3/EP4 completions %llu/%llu, out/in packet errors %llu/%llu, submit errors %llu, last status out/in 0x%x/0x%x, packets 0x%x/0x%x, submit 0x%x",
+         (unsigned long long)usb.out_ep_completions[0], (unsigned long long)usb.out_ep_completions[1],
+         (unsigned long long)usb.out_pkt_errors, (unsigned long long)usb.in_pkt_errors,
+         (unsigned long long)usb.submit_errors, usb.out_last_status, usb.in_last_status,
+         usb.out_last_pkt_status, usb.in_last_pkt_status, usb.last_submit_error);
     LOGF("stats: out underruns %llu (%llu frames), min out margin %.2f ms, in underruns %u (in lag max %.2f ms), xruns %u, clock jitter max %.2f ms",
          (unsigned long long)g_out_underruns, (unsigned long long)g_out_missing_frames,
          g_margin_min == INT64_MAX ? 0.0 : g_margin_min * 1000.0 / atomic_load(&g_shm->rate),
@@ -169,6 +176,22 @@ static void on_midi_in(void *ctx, const uint8_t *pkts, size_t len)
 }
 
 static void device_closed(void);
+static int stream_start(void);
+
+static void on_recover(void *ctx, const char *reason)
+{
+    uint64_t generation = atomic_load(&g_shm->generation);
+    // Let callbacks drain on their own queue. Coalesce through the engine's
+    // stopping flag and reject requests superseded by a user stop/rate change.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), g_q, ^{
+        if (!g_dev || !g_want_running || !atomic_load(&g_shm->running) ||
+            atomic_load(&g_shm->generation) != generation) return;
+        LOGF("recovering USB stream: %s", reason);
+        report_stats();
+        int r = stream_start();
+        if (r) LOGF("USB recovery failed: %s; select the output again to retry", ftp_strerror(r));
+    });
+}
 
 static void on_gone(void *ctx)
 {
@@ -234,7 +257,7 @@ static void try_open(void)
 {
     if (g_dev) return;
     ftp_callbacks cb = { .render = on_render, .capture = on_capture, .clock = on_clock,
-                         .midi_in = on_midi_in, .gone = on_gone, .xrun = on_xrun };
+                         .midi_in = on_midi_in, .gone = on_gone, .xrun = on_xrun, .recover = on_recover };
     int r = ftp_open(&g_dev, &cb, g_verbose);
     if (r) {
         g_dev = NULL;

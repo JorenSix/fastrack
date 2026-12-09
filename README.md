@@ -46,6 +46,11 @@ MIDI Setup. MIDI shows up as **FastTrack Pro MIDI**.
 
 Logs: `/var/log/fasttrackd.log`
 
+Output pairs share an ordered USB queue. If a USB transfer fails, an endpoint
+stalls, or the clock loses its schedule, the service attempts to restart all
+audio streams together. Recovery can briefly interrupt playback. The log
+includes endpoint completion counts, packet errors, and recovery reasons.
+
 ## How it works
 
 ```
@@ -76,3 +81,8 @@ quirks as the Linux kernel (`sound/usb/quirks.c`).
 device descriptors (`--dump`, needs `brew install libusb`), and play test
 tones and record (`sudo ftp-probe --tone 48000 --record in.wav`). Stop the
 service first.
+
+`make test` runs format/clock tests and USB engine tests using simulated
+interfaces, including delayed completions, failure recovery, and eight hours
+of virtual packet scheduling at each supported rate. These tests do not open
+the device or replace a sustained hardware playback test.

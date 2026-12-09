@@ -42,8 +42,12 @@ uninstall:
 $(B)/test_format: tests/test_format.c $(COMMON) common/*.h | $(B)
 	$(CC) $(CFLAGS) -o $@ tests/test_format.c $(COMMON)
 
-test: $(B)/test_format
+$(B)/test_usb: tests/test_usb.m common/ftp_usb.m $(COMMON) common/*.h | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/test_usb.m $(COMMON) $(ENGLIBS)
+
+test: $(B)/test_format $(B)/test_usb
 	./$(B)/test_format
+	./$(B)/test_usb
 
 clean:
 	rm -rf $(B)

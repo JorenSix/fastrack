@@ -57,6 +57,9 @@ typedef struct {
     void (*gone)(void *ctx);
     // Glitch report (late completion, packet error, ...).
     void (*xrun)(void *ctx, const char *what);
+    // Stream cannot continue safely. Called once per failure on the USB queue.
+    // Restart/stop from a different control queue; never synchronously here.
+    void (*recover)(void *ctx, const char *reason);
 } ftp_callbacks;
 
 typedef struct {
