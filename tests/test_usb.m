@@ -102,13 +102,14 @@ static FTPEngine *test_engine(test_context *ctx)
 static void complete(FTPEngine *e, unsigned ep, NSUInteger index, IOReturn packet_status)
 {
     dispatch_sync(e->q, ^{
-        TestPipe *p = (TestPipe *)e->pOut[ep];
+        TestPipe *p = (TestPipe *)(ep == 2 ? e->pIn : e->pOut[ep]);
         assert(index < p.requests.count);
         TestRequest *r = p.requests[index];
         [p.requests removeObjectAtIndex:index];
         uint64_t base = (uint64_t)(r.frame * e->ticks_per_ms);
         for (NSUInteger i = 0; i < r.count; i++) {
-            r.transactions[i].status = packet_status;
+            // Pre-marked packets model partial losses in an otherwise successful transfer.
+            if (!r.transactions[i].status) r.transactions[i].status = packet_status;
             r.transactions[i].timeStamp = base + (uint64_t)(i * e->ticks_per_ms);
         }
         r.completion(kIOReturnSuccess, r.transactions);
@@ -164,6 +165,8 @@ static void test_failures(void)
     ctx = (test_context){0};
     assert(ftp_start(&d, &cfg) == 0);
     complete(e, 0, 0, kIOReturnIsoTooOld);
+    complete(e, 1, 0, kIOReturnIsoTooOld);
+    assert(ctx.recoveries == 1);
     request_recovery(e, "duplicate");
     assert(ctx.recoveries == 1); // coalesce until a new stream is started
     ftp_stop(&d); assert(e->inflight == 0);
@@ -213,6 +216,27 @@ static void test_failures(void)
     ftp_stop(&d); assert(e->inflight == 0);
 }
 
+static void test_late_capture(void)
+{
+    test_context ctx = {0};
+    FTPEngine *e = test_engine(&ctx);
+    ftp_dev d = { .engine = (__bridge void *)e };
+    ftp_stream_config cfg = { .rate = 48000 };
+    assert(ftp_start(&d, &cfg) == 0);
+    for (int ep = 0; ep < 2; ep++) {
+        TestRequest *r = ((TestPipe *)e->pOut[ep]).requests[0];
+        r.transactions[6].status = r.transactions[7].status = kIOReturnIsoTooOld;
+    }
+    complete(e, 2, 0, kIOReturnIsoTooOld);
+    assert(e->stats.in_pkt_errors == (unsigned)e->cfg.pkts);
+    assert(ctx.recoveries == 0 && ((TestPipe *)e->pIn).requests.count == 2);
+    complete(e, 0, 0, 0);
+    complete(e, 1, 0, 0);
+    assert(ctx.clocks == 1 && ctx.renders == 3 && ctx.recoveries == 0);
+    assert(e->stats.out_pkt_errors == 4);
+    ftp_stop(&d);
+}
+
 static void test_long_run(void)
 {
     // Eight hours of virtual USB time at each rate; exercise the actual slot
@@ -242,7 +266,7 @@ int main(void)
     @autoreleasepool {
         unsetenv("FTP_XFERS"); unsetenv("FTP_PKTS");
         test_order(44100); test_order(48000); test_order(88200); test_order(96000);
-        test_failures(); test_long_run();
+        test_failures(); test_late_capture(); test_long_run();
         puts("USB ordering, recovery and 8-hour virtual stream tests passed");
     }
 }

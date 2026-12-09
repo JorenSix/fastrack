@@ -248,7 +248,7 @@ static UInt32 out_queue_frames(void)
 {
     ftp_shm *s = atomic_load(&g_shm);
     UInt32 q = s ? atomic_load(&s->output_queue_frames) : 0;
-    return q ? q : (UInt32)(g_rate * 0.016);
+    return q ? q : (UInt32)(g_rate * (g_rate <= 48000 ? 0.024 : 0.016));
 }
 
 // Headroom between the HAL and the USB engine; set by fasttrackd (FTP_SAFETY_OUT_MS / FTP_SAFETY_IN_MS).

@@ -232,7 +232,8 @@ static int stream_start(void)
     g_xrun_logs = 0;
     atomic_store(&s->rate, g_rate);
     atomic_store(&s->out_pairs, g_rate > 48000 ? 1 : 2);
-    ftp_stream_config cfg = { .rate = g_rate, .input_iface = g_input };
+    ftp_stream_config cfg = { .rate = g_rate, .input_iface = g_input,
+                              .xfers = g_rate <= 48000 ? 3 : 2 };
     // seed the clock line at the nominal rate until the DLL locks
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
