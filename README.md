@@ -1,3 +1,5 @@
+<img align="right" src="assets/fastrack.svg" width="168" alt="A speeding 19-inch audio rack with a stereo meter and graphic equalizer">
+
 # FastTrack Pro driver for macOS
 
 A user-space macOS driver for the **M-Audio FastTrack Pro** (USB `0763:2012`)

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12 -4 388 244" role="img" aria-labelledby="title">
+  <title id="title">A blue audio rack racing forward, with a stereo meter, open bays and a graphic equalizer</title>
+  <defs>
+    <linearGradient id="face" x2="0" y2="1">
+      <stop stop-color="#65dcff"/>
+      <stop offset="1" stop-color="#2684ef"/>
+    </linearGradient>
+    <g id="rail">
+      <rect width="14" height="130" fill="#8099c3" stroke="none"/>
+      <path d="M7 47V92" stroke-width="6" stroke-dasharray="6 7" stroke-linecap="butt"/>
+      <path d="M7 10v1m0 18v1m0 70v1m0 18v1" stroke-width="6"/>
+    </g>
+    <g id="slider">
+      <rect x="-7" y="-4" width="14" height="8" rx="2" fill="#ffb628" stroke-width="3"/>
+    </g>
+  </defs>
+  <g transform="rotate(-11 160 105)" stroke="#101c39" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Slipstream -->
+    <path d="M22 51H114M6 80H55M29 109H96M12 137H37M51 137H95" stroke="#ffab23" stroke-width="10"/>
+    <path d="M47 64H100M16 95H66M34 157H107" stroke="#259fee"/>
+    <!-- Flight case -->
+    <path d="M91 46L66 25V152L91 177Z" fill="#2656bb"/>
+    <path d="M66 25H254L280 46H91Z" fill="#a2efff"/>
+    <rect x="89" y="44" width="194" height="138" rx="7" fill="#101c39"/>
+    <!-- Recessed empty bays -->
+    <path d="M111 87H261V139H111Z" fill="#1e3156" stroke="none"/>
+    <path d="M111 139L136 120H240L261 139Z" fill="#344e79" stroke="none"/>
+    <path d="M261 87V139L240 120V87Z" fill="#142442" stroke="none"/>
+    <!-- Stereo interface -->
+    <rect x="109" y="48" width="154" height="39" rx="3" fill="url(#face)" stroke-width="4"/>
+    <rect x="121" y="55" width="88" height="25" rx="4" fill="#101c39" stroke="none"/>
+    <path d="M127 63H171M127 72H160" stroke="#59ffcf" stroke-dasharray="7 4" stroke-linecap="butt" stroke-width="6"/>
+    <path d="M171 63H189M160 72H167" stroke="#ffca39" stroke-dasharray="7 4" stroke-width="6" stroke-linecap="butt"/>
+    <path d="M193 63H200" stroke="#ff6050" stroke-width="6" stroke-linecap="butt"/>
+    <circle cx="235" cy="67" r="13" fill="#f3fbff" stroke-width="4"/>
+    <path d="M235 67L241 60" stroke-width="4"/>
+    <!-- Graphic equalizer -->
+    <rect x="109" y="139" width="154" height="39" rx="3" fill="url(#face)" stroke-width="4"/>
+    <path d="M126 148v21m20-21v21m20-21v21m20-21v21m20-21v21m20-21v21m20-21v21" stroke-width="4"/>
+    <use href="#slider" x="126" y="153"/>
+    <use href="#slider" x="146" y="159"/>
+    <use href="#slider" x="166" y="165"/>
+    <use href="#slider" x="186" y="161"/>
+    <use href="#slider" x="206" y="154"/>
+    <use href="#slider" x="226" y="151"/>
+    <use href="#slider" x="246" y="158"/>
+    <use href="#rail" x="93" y="48"/>
+    <use href="#rail" x="265" y="48"/>
+    <!-- Sound waves -->
+    <path transform="translate(44 -12)" d="M253 111Q268 131 253 151M271 99Q296 131 271 163M289 86Q325 131 289 176" fill="none" stroke="#ffab23" stroke-width="10"/>
+  </g>
+</svg>
