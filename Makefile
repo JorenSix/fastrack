@@ -53,5 +53,9 @@ test: $(B)/test_format $(B)/test_usb $(B)/test_timeline
 	./$(B)/test_usb
 	./$(B)/test_timeline
 
+.PHONY: investigate
+investigate: test
+	python3 -B -m unittest discover -s tests -p test_analyse_log.py
+
 clean:
 	rm -rf $(B)
