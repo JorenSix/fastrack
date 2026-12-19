@@ -314,7 +314,8 @@ static bool submit_out(FTPEngine *e, int si, int ep)
     out_slot *s = &e->slots[si];
     iso_xfer *x = &s->x[ep];
     NSMutableData *buf = e->outData[si][ep];
-    ftp_pack_s24be(buf.mutableBytes, s->staging, s->total, FTP_OUT_CHANNELS, (unsigned)(2 * ep));
+    (e->cfg.little_endian ? ftp_pack_s24le : ftp_pack_s24be)(
+        buf.mutableBytes, s->staging, s->total, FTP_OUT_CHANNELS, (unsigned)(2 * ep));
     uint32_t off = 0;
     for (int i = 0; i < e->cfg.pkts; i++) {
         x->tx[i] = (IOUSBHostIsochronousTransaction){ .requestCount = s->sizes[i] * FTP_BYTES_PER_FRAME, .offset = off };
@@ -365,7 +366,8 @@ static void in_done(FTPEngine *e, int si, IOReturn st, IOUSBHostIsochronousTrans
         uint32_t n = tl[i].completeCount / FTP_BYTES_PER_FRAME;
         e->stats.in_bytes += tl[i].completeCount;
         if (tl[i].completeCount) e->stats.in_last_len = tl[i].completeCount;
-        ftp_unpack_s24be(e->in_tmp + (size_t)frames * FTP_IN_CHANNELS, base + tl[i].offset, n, FTP_IN_CHANNELS, 0);
+        (e->cfg.little_endian ? ftp_unpack_s24le : ftp_unpack_s24be)(
+            e->in_tmp + (size_t)frames * FTP_IN_CHANNELS, base + tl[i].offset, n, FTP_IN_CHANNELS, 0);
         if (n) last_capture_time = tl[i].timeStamp;
         frames += n;
     }
