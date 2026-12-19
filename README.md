@@ -45,6 +45,13 @@ To record, **44.1 or 48 kHz** will do.
 ## Install
 
 You’ll need **macOS 15** and the **Xcode Command Line Tools** to play.\
+If the tools are missing, run this in Terminal today.
+
+```sh
+xcode-select --install
+```
+
+Click **Install** and wait for setup to finish. Then you’re on your way.\
 Build and install with the first two lines. Save the third for moving day.
 
 ```sh
