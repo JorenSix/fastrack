@@ -36,6 +36,19 @@ static void test_pack(void)
     }
 }
 
+static void test_signed_limits(void)
+{
+    const uint8_t le[] = {0,0,128, 255,255,255, 0,0,0, 255,255,127};
+    const uint8_t be[] = {128,0,0, 255,255,255, 0,0,0, 127,255,255};
+    const float expected[] = {-1, -1.0f/8388608, 0, 8388607.0f/8388608};
+    float a[4], b[4], c[4];
+    ftp_unpack_s24le(a, le, 2, 2, 0);
+    ftp_unpack_s24be(b, be, 2, 2, 0);
+    ftp_i24le_to_f32(c, le, 4);
+    for (int i = 0; i < 4; i++)
+        CHECK(a[i] == expected[i] && b[i] == expected[i] && c[i] == expected[i]);
+}
+
 static void test_sched(void)
 {
     const uint32_t rates[] = { 44100, 48000, 88200, 96000 };
@@ -74,6 +87,7 @@ static void test_dll(void)
 int main(void)
 {
     test_pack();
+    test_signed_limits();
     test_sched();
     test_dll();
     if (failures) { printf("%d failure(s)\n", failures); return 1; }

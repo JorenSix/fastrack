@@ -75,6 +75,16 @@ static dispatch_queue_t g_xq;      // XPC connection target queue (events, async
 static dispatch_queue_t g_rq;      // synchronous requests (never the target queue)
 static xpc_connection_t _Atomic g_conn; // replaced on g_xq, read from g_rq too
 static ftp_shm *_Atomic g_shm;
+// The daemon generation restarts at one in a new mapping. Publish an
+// independent epoch on g_xq so the HAL can distinguish those timelines.
+static _Atomic uint64_t g_mapping_seq;
+
+static void publish_mapping(ftp_shm *s)
+{
+    atomic_fetch_add(&g_mapping_seq, 1); // odd while replacing the mapping
+    atomic_store(&g_shm, s);
+    atomic_fetch_add(&g_mapping_seq, 1);
+}
 static _Atomic bool g_present;
 
 static Float64  g_ticks_per_sample_nominal;
@@ -220,7 +230,7 @@ static void hello(void)
         if (len >= sizeof(ftp_shm) && ((ftp_shm *)addr)->magic == FTP_SHM_MAGIC && ((ftp_shm *)addr)->version == FTP_SHM_VERSION) {
             // An old mapping (from a previous daemon instance) is intentionally
             // leaked: the IO thread may still be touching it.
-            atomic_store(&g_shm, (ftp_shm *)addr);
+            publish_mapping((ftp_shm *)addr);
             set_present(xpc_dictionary_get_bool(r, FTP_KEY_PRESENT));
         } else {
             LOG("fasttrackd shared memory mismatch");
@@ -795,10 +805,14 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 c
 
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, Float64 *st, UInt64 *ht, UInt64 *seed)
 {
+    uint64_t seq = atomic_load(&g_mapping_seq);
     ftp_shm *s = atomic_load(&g_shm);
+    uint64_t generation = s ? atomic_load(&s->generation) : 0;
     uint64_t as, ah;
     double tps;
-    if (!s || !atomic_load(&s->running) || !ftp_shm_read_clock(s, &as, &ah, &tps)) {
+    if ((seq & 1) || !s || !atomic_load(&s->running) ||
+        !ftp_shm_read_clock(s, &as, &ah, &tps) ||
+        generation != atomic_load(&s->generation) || seq != atomic_load(&g_mapping_seq)) {
         // Not streaming (yet): free-run on the host clock so the HAL stays sane.
         double nominal = g_ticks_per_sample_nominal / g_rate;
         uint64_t now = mach_absolute_time();
@@ -814,7 +828,9 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev
     double z = floor(cur / FTP_RING_FRAMES) * FTP_RING_FRAMES;
     *st = z;
     *ht = (UInt64)((double)ah + (z - (double)as) * tps);
-    *seed = atomic_load(&s->generation) + 1;
+    // Reserve seed 1 for the fallback clock. Each mapping has its own
+    // namespace of 2^32 stream starts.
+    *seed = ((seq / 2) << 32) | (uint32_t)generation;
     return 0;
 }
 

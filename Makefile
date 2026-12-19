@@ -45,9 +45,13 @@ $(B)/test_format: tests/test_format.c $(COMMON) common/*.h | $(B)
 $(B)/test_usb: tests/test_usb.m common/ftp_usb.m $(COMMON) common/*.h | $(B)
 	$(CC) $(CFLAGS) -o $@ tests/test_usb.m $(COMMON) $(ENGLIBS)
 
-test: $(B)/test_format $(B)/test_usb
+$(B)/test_timeline: tests/test_timeline.c plugin/FastTrackPro.c $(COMMON) common/*.h | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/test_timeline.c $(COMMON) -framework CoreAudio -framework CoreFoundation
+
+test: $(B)/test_format $(B)/test_usb $(B)/test_timeline
 	./$(B)/test_format
 	./$(B)/test_usb
+	./$(B)/test_timeline
 
 clean:
 	rm -rf $(B)

@@ -16,6 +16,7 @@
 @property(strong) NSMutableArray<TestRequest *> *requests;
 @property dispatch_queue_t queue;
 @property BOOL failNext;
+@property uint64_t earliestFrame;
 @property BOOL holdAbort;
 @end
 @implementation TestPipe
@@ -25,7 +26,7 @@
                         options:(IOUSBHostIsochronousTransferOptions)options error:(NSError **)error
               completionHandler:(IOUSBHostIsochronousTransactionCompletionHandler)completion
 {
-    if (self.failNext) {
+    if (self.failNext || frame < self.earliestFrame) {
         self.failNext = NO;
         if (error) *error = [NSError errorWithDomain:@"test" code:kIOReturnIsoTooOld userInfo:nil];
         return NO;
@@ -67,7 +68,7 @@
 { if (transferred) *transferred = 0; return YES; }
 @end
 
-typedef struct { uint64_t next, renders, recoveries, clocks; } test_context;
+typedef struct { uint64_t next, renders, recoveries, clocks, captures; } test_context;
 static void render_test(void *ctx, uint64_t pos, float *buf, uint32_t frames)
 {
     test_context *c = ctx;
@@ -216,6 +217,31 @@ static void test_failures(void)
     ftp_stop(&d); assert(e->inflight == 0);
 }
 
+static void capture_test(void *ctx, uint64_t pos, uint64_t host, const float *buf, uint32_t frames)
+{
+    assert(frames == 1 && buf[0] == -1.0f && buf[1] == 1.0f / 8388608.0f);
+    ((test_context *)ctx)->captures++;
+}
+
+static void test_capture_order(void)
+{
+    for (int le = 0; le <= 1; le++) {
+        test_context ctx = {0};
+        FTPEngine *e = test_engine(&ctx);
+        e->cb.capture = capture_test;
+        ftp_dev d = { .engine = (__bridge void *)e };
+        ftp_stream_config cfg = { .rate = 48000, .little_endian = le };
+        assert(ftp_start(&d, &cfg) == 0);
+        uint8_t *b = e->inData[0].mutableBytes;
+        b[le ? 2 : 0] = 0x80;
+        b[le ? 3 : 5] = 1;
+        e->in_x[0].tx[0].completeCount = 6;
+        complete(e, 2, 0, 0);
+        assert(ctx.captures == 1);
+        ftp_stop(&d);
+    }
+}
+
 static void test_late_capture(void)
 {
     test_context ctx = {0};
@@ -235,6 +261,40 @@ static void test_late_capture(void)
     assert(ctx.clocks == 1 && ctx.renders == 3 && ctx.recoveries == 0);
     assert(e->stats.out_pkt_errors == 4);
     ftp_stop(&d);
+}
+
+// Model a busy serial queue by advancing the controller's submission cutoff.
+// This tests the recovery policy, not the controller's true lead requirement.
+static void test_cutoff(void)
+{
+    test_context ctx = {0};
+    FTPEngine *e = test_engine(&ctx);
+    ftp_dev d = { .engine = (__bridge void *)e };
+    const unsigned delays[] = {1,4,8,16,32,100};
+    const unsigned rates[] = {44100,96000,48000,88200};
+    for (unsigned r = 0; r < 4; r++) {
+        unsigned depth = rates[r] <= 48000 ? 3 : 2;
+        for (unsigned i = 0; i < 6; i++) {
+            ctx = (test_context){0};
+            TestPipe *p = ((TestInterface *)e->ifOut12).pipe;
+            p.earliestFrame = 0;
+            ftp_stream_config cfg = { .rate = rates[r], .xfers = depth, .little_endian = i % 2 };
+            assert(ftp_start(&d, &cfg) == 0);
+            // First value is 1/128, encoded as 0x010000.
+            const uint8_t *b = p.requests[0].payload.bytes;
+            assert(b[0] == !cfg.little_endian && b[1] == 0 && b[2] == cfg.little_endian);
+            p.earliestFrame = p.requests[0].frame + 8 + delays[i];
+            complete(e, 0, 0, 0);
+            if (depth == 3) {
+                assert(ctx.renders == depth);
+                complete(e, 1, 0, 0); // capture still outstanding
+            }
+            assert(ctx.recoveries == (delays[i] > 8 * (depth - 1)));
+            assert(p.requests.count == depth - ctx.recoveries);
+            ftp_stop(&d);
+            assert(!e->inflight);
+        }
+    }
 }
 
 static void test_long_run(void)
@@ -266,7 +326,7 @@ int main(void)
     @autoreleasepool {
         unsetenv("FTP_XFERS"); unsetenv("FTP_PKTS");
         test_order(44100); test_order(48000); test_order(88200); test_order(96000);
-        test_failures(); test_late_capture(); test_long_run();
+        test_capture_order(); test_cutoff(); test_failures(); test_late_capture(); test_long_run();
         puts("USB ordering, recovery and 8-hour virtual stream tests passed");
     }
 }

@@ -1,5 +1,14 @@
 #include "ftp_format.h"
 
+// Build the unsigned word first. Bias the sign bit before subtraction
+// so both the conversion to int32_t and the subtraction are in range.
+static inline float from_s24(uint8_t high, uint8_t middle, uint8_t low)
+{
+    uint32_t bits = ((uint32_t)high << 16) | ((uint32_t)middle << 8) | low;
+    int32_t sample = (int32_t)(bits ^ 0x800000u) - 0x800000;
+    return sample * (1.0f / 8388608.0f);
+}
+
 static inline int32_t to_s24(float f)
 {
     if (!(f == f)) return 0; // NaN
@@ -15,7 +24,7 @@ void ftp_pack_s24be(uint8_t *dst, const float *src, size_t frames,
     for (size_t i = 0; i < frames; i++) {
         const float *f = src + i * src_channels + first_channel;
         for (unsigned c = 0; c < FTP_STREAM_CHANNELS; c++) {
-            int32_t s = to_s24(f[c]);
+            uint32_t s = (uint32_t)to_s24(f[c]);
             *dst++ = (uint8_t)(s >> 16);
             *dst++ = (uint8_t)(s >> 8);
             *dst++ = (uint8_t)s;
@@ -29,9 +38,9 @@ void ftp_unpack_s24be(float *dst, const uint8_t *src, size_t frames,
     for (size_t i = 0; i < frames; i++) {
         float *f = dst + i * dst_channels + first_channel;
         for (unsigned c = 0; c < FTP_STREAM_CHANNELS; c++) {
-            int32_t s = ((int32_t)src[0] << 24) | ((int32_t)src[1] << 16) | ((int32_t)src[2] << 8);
+            float sample = from_s24(src[0], src[1], src[2]);
             src += 3;
-            f[c] = (float)((double)(s >> 8) / 8388608.0);
+            f[c] = sample;
         }
     }
 }
@@ -42,7 +51,7 @@ void ftp_pack_s24le(uint8_t *dst, const float *src, size_t frames,
     for (size_t i = 0; i < frames; i++) {
         const float *f = src + i * src_channels + first_channel;
         for (unsigned c = 0; c < FTP_STREAM_CHANNELS; c++) {
-            int32_t s = to_s24(f[c]);
+            uint32_t s = (uint32_t)to_s24(f[c]);
             *dst++ = (uint8_t)s;
             *dst++ = (uint8_t)(s >> 8);
             *dst++ = (uint8_t)(s >> 16);
@@ -56,9 +65,9 @@ void ftp_unpack_s24le(float *dst, const uint8_t *src, size_t frames,
     for (size_t i = 0; i < frames; i++) {
         float *f = dst + i * dst_channels + first_channel;
         for (unsigned c = 0; c < FTP_STREAM_CHANNELS; c++) {
-            int32_t s = ((int32_t)src[2] << 24) | ((int32_t)src[1] << 16) | ((int32_t)src[0] << 8);
+            float sample = from_s24(src[2], src[1], src[0]);
             src += 3;
-            f[c] = (float)((double)(s >> 8) / 8388608.0);
+            f[c] = sample;
         }
     }
 }
@@ -85,15 +94,15 @@ uint32_t ftp_sched_max(uint32_t rate)
 void ftp_i24le_to_f32(float *dst, const uint8_t *src, size_t samples)
 {
     for (size_t i = 0; i < samples; i++, src += 3) {
-        int32_t s = ((int32_t)src[2] << 24) | ((int32_t)src[1] << 16) | ((int32_t)src[0] << 8);
-        dst[i] = (float)((double)(s >> 8) / 8388608.0);
+        float sample = from_s24(src[2], src[1], src[0]);
+        dst[i] = sample;
     }
 }
 
 void ftp_f32_to_i24le(uint8_t *dst, const float *src, size_t samples)
 {
     for (size_t i = 0; i < samples; i++) {
-        int32_t s = to_s24(src[i]);
+        uint32_t s = (uint32_t)to_s24(src[i]);
         *dst++ = (uint8_t)s;
         *dst++ = (uint8_t)(s >> 8);
         *dst++ = (uint8_t)(s >> 16);

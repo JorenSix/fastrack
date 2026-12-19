@@ -205,6 +205,8 @@ static void on_recover(void *ctx, const char *reason)
 
 static int tone(uint32_t rate, double seconds, const char *wav_path, int digital, unsigned mask, bool le, bool no34, bool noin)
 {
+    if (le) fprintf(stderr, "Warning: --le changes playback and capture byte order. "
+                            "Mute monitoring first. A mismatch can produce loud noise.\n");
     probe p = { .rate = rate, .channel_mask = mask };
     if (wav_path) {
         p.wav = fopen(wav_path, "wb");

@@ -3,7 +3,7 @@
 //
 // Mirrors what Linux snd-usb-audio does for this device:
 //   * switch to USB configuration 2 (snd_usb_fasttrackpro_boot_quirk)
-//   * use 24-bit big-endian alt settings (alt 3: 44.1/48/88.2/96 kHz)
+//   * use 24-bit big-endian alt settings (alt 2: 44.1/48, alt 3: 88.2/96 kHz)
 //   * treat playback as adaptive (ignore feedback EPs), set the rate with a
 //     UAC1 SET_CUR SAMPLING_FREQ request on the OUT endpoints
 // plus USB-MIDI on interface 1.
